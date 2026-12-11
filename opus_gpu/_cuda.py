@@ -1,4 +1,5 @@
 from functools import lru_cache
+import time
 import gzip
 from importlib.resources import files
 from itertools import accumulate
@@ -136,10 +137,18 @@ def _launch_decode(cp, module, stride, multiprocessors, streams, paths):
     )
     # Spread small batches across SMs before filling all 32 lanes of a warp.
     lanes = min(32, 1 << max(0, (count // multiprocessors).bit_length() - 1))
+    # Pageable DtoH may hold the host in the CUDA API for the entire decode.
+    pinned = cp.cuda.alloc_pinned_memory(status.nbytes)
+    errors = np.frombuffer(pinned, dtype=np.int32, count=count)
+    stream = cp.cuda.get_current_stream()
+    done = cp.cuda.Event(disable_timing=True)
     module.get_function("decode_streams")(
         ((count + lanes - 1) // lanes,), (lanes,), args
     )
-    errors = status.get()
+    status.get(out=errors, stream=stream, blocking=False)
+    done.record(stream)
+    while not done.done:
+        time.sleep(0.0005)
     for index in np.flatnonzero(errors):
         raise ValueError(f"{paths[index]}: libopus error {errors[index]}")
     return output, offsets
