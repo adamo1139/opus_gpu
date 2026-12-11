@@ -231,3 +231,22 @@ def test_cuda_subdivides_and_preserves_pcm_order(corpus, monkeypatch, cause):
     for i, (pcm, s) in enumerate(zip(arrays, streams, strict=True)):
         assert pcm.shape == (s.end - s.skip, s.channels)
         assert np.all(pcm == i)
+
+
+def test_continued_audio_across_pages_and_tags():
+    from opus_gpu._encode import _page_from_payload
+    from opus_gpu._ogg import _parse
+
+    header = struct.pack("<8sBBHIhB", b"OpusHead", 1, 1, 0, 48000, 0, 0)
+    tags = b"OpusTags" + bytes(8)
+    single = b"\xf8\xff\xfe"
+    continued = b"\xf8" + bytes(512)
+    variable = b"\xfb\x02\xff\xfe"
+    raw = _page_from_payload(7, 0, 2, 960, [len(header), len(tags), 3, 255],
+                             header + tags + single + continued[:255])
+    raw += _page_from_payload(7, 1, 1, 2**64 - 1, [255], continued[255:510])
+    raw += _page_from_payload(7, 2, 5, 3840, [3, 4], continued[510:] + variable)
+    stream = _parse(bytes(raw))
+    assert stream.data == single + continued + variable
+    assert stream.packet_sizes.tolist() == [3, 513, 4]
+    assert stream.frames == 3840

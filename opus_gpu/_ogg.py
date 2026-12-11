@@ -1,7 +1,6 @@
 """Read one mapping-family-zero Ogg Opus stream for packet-level decoding."""
 
 from dataclasses import dataclass
-from pathlib import Path
 import struct
 import zlib
 
@@ -39,6 +38,12 @@ def _packet_frames(packet):
     return samples
 
 
+# Codes 0–2 describe the whole packet duration in the TOC byte.
+_TOC_FRAMES = tuple(
+    _packet_frames(bytes([toc])) if toc & 3 != 3 else 0 for toc in range(256)
+)
+
+
 @dataclass
 class Stream:
     data: bytes
@@ -51,7 +56,8 @@ class Stream:
 
 
 def read_stream(path):
-    raw = Path(path).read_bytes()
+    with open(path, "rb") as source:
+        raw = source.read()
     try:
         return _parse(raw)
     except ValueError as error:
@@ -62,7 +68,8 @@ def _parse(raw):
     pos = sequence = headers = frames = 0
     serial = origin = None
     pending = bytearray()
-    packets = []
+    packet_sizes = []
+    payloads = []
     channels = gain = skip = 0
     while pos < len(raw):
         if raw[pos : pos + 5] != b"OggS\0" or pos + 27 > len(raw):
@@ -84,10 +91,20 @@ def _parse(raw):
         sequence = (sequence + 1) & 0xFFFFFFFF
         previous = frames
         packet_start = start
+        # Append the audio portion of each page once. A packet spanning pages
+        # contributes several consecutive slices and a single packet size.
+        audio_start = start if headers == 2 else end
         for length in lacing:
             start += length
             if length == 255:
                 continue
+            if headers == 2 and not pending and start > packet_start:
+                duration = _TOC_FRAMES[raw[packet_start]]
+                if duration:
+                    frames += duration
+                    packet_sizes.append(start - packet_start)
+                    packet_start = start
+                    continue
             packet = raw[packet_start:start]
             packet_start = start
             if pending:
@@ -107,9 +124,12 @@ def _parse(raw):
                 if not packet.startswith(b"OpusTags"):
                     raise ValueError("missing OpusTags")
                 headers += 1
+                audio_start = start
             else:
                 frames += _packet_frames(packet)
-                packets.append(packet)
+                packet_sizes.append(len(packet))
+        if audio_start < end:
+            payloads.append(raw[audio_start:end])
         pending.extend(raw[packet_start:end])
         pos = end
         if frames > previous:
@@ -124,8 +144,8 @@ def _parse(raw):
             if not max(skip, previous) <= stop <= frames:
                 raise ValueError("invalid final Ogg granule position")
             return Stream(
-                b"".join(packets),
-                np.fromiter(map(len, packets), dtype=np.uint32, count=len(packets)),
+                b"".join(payloads),
+                np.asarray(packet_sizes, dtype=np.uint32),
                 channels,
                 gain,
                 frames,
